@@ -1,0 +1,131 @@
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated top-level test names to run (empty = full suite)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Produce module zip (golang.org/x/mod/zip.CreateFromDir)
+        shell: bash
+        run: |
+          set -euo pipefail
+          HELPER="$RUNNER_TEMP/zipper"
+          mkdir -p "$HELPER" "$RUNNER_TEMP/build_output"
+          cat > "$HELPER/main.go" <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	if len(os.Args) != 5 {
+          		log.Fatal("usage: zipper <module-path> <version> <source-dir> <output-zip>")
+          	}
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          (cd "$HELPER" && go mod init example.com/zipper && go get golang.org/x/mod@v0.28.0 && go mod tidy)
+          # Zip a copy of the tree without this sealing workflow (upstream ships no .github/).
+          SRC="$RUNNER_TEMP/modsrc"
+          rsync -a --exclude='.git' ./ "$SRC/"
+          rm -f "$SRC/.github/workflows/seal-build.yml"
+          if [ -d "$SRC/.github" ]; then find "$SRC/.github" -depth -type d -empty -delete; fi
+          (cd "$HELPER" && go run . golang.org/x/net v0.45.0 "$SRC" "$RUNNER_TEMP/build_output/v0.45.0.zip")
+          mkdir -p build_output
+          cp "$RUNNER_TEMP/build_output/v0.45.0.zip" build_output/
+          unzip -l build_output/v0.45.0.zip | tail -n 1
+
+      - name: Build
+        run: go build ./...
+
+      # The ipv4/ipv6/icmp/nettest suites probe the host network stack and skip
+      # themselves when it lacks what they exercise: nettest.RoutedInterface("ip6")
+      # ignores ::1, so loopback needs a non-loopback IPv6 address; icmp's
+      # non-privileged ping test needs ping_group_range to cover the runner user.
+      # Loopback is deliberately left without the MULTICAST flag: with it (and
+      # multicast routes over lo) ipv4 TestPacketConnReadWriteMulticastUDP's
+      # source-specific 232.0.1.254/src=127.0.0.1 case and ipv6
+      # TestPacketConnReadWriteMulticastUDP's ff02::114 case never receive their
+      # packet on GitHub-hosted runners and hang until the 10m test timeout.
+      - name: Configure loopback networking for the network tests
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.lo.disable_ipv6=0
+          sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
+          sudo ip -6 addr add fd00:5ea1::1/64 dev lo
+          ip addr show lo
+
+      - name: Test
+        shell: bash
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -eo pipefail
+          # count <ERE> <file>: number of matching lines (0 when none)
+          count() { awk -v re="$1" '$0 ~ re {n++} END {print n+0}' "$2"; }
+          # Test binaries run as root (go test -exec sudo) so the raw-socket
+          # tests (nettest.SupportsRawSocket) run instead of skipping.
+          if [ -n "$TEST_FILTER" ]; then
+            go test -exec sudo -count=1 -v -run "^($(echo "$TEST_FILTER" | tr ' ' '|'))$" ./... 2>&1 | tee "$RUNNER_TEMP/scoped.log"
+            for t in $TEST_FILTER; do
+              grep -qE "^=== RUN[[:space:]]+${t}(/|$)" "$RUNNER_TEMP/scoped.log" || { echo "selected test $t did not run"; exit 1; }
+            done
+            echo "TEST SUMMARY: $(count '^--- PASS' "$RUNNER_TEMP/scoped.log") passed, $(count '^--- FAIL' "$RUNNER_TEMP/scoped.log") failed"
+          else
+            go test -exec sudo -count=1 -v ./... 2>&1 | tee "$RUNNER_TEMP/full.log"
+            echo "===== SKIPPED TESTS (package: test: reason) ====="
+            # Attribute each "file.go:N: msg" log line to the test last named by
+            # an "=== RUN/CONT/NAME" line; a package's tests precede its "ok" line.
+            awk '
+              /^=== (RUN|CONT|NAME|PAUSE)/ {cur=$3}
+              /^[[:space:]]+[^[:space:]]+\.go:[0-9]+: / {if (cur != "") {r=$0; sub(/^[[:space:]]+/, "", r); reason[cur]=r}}
+              /^[[:space:]]*--- SKIP: / {n++; name[n]=$3; why[n]=(($3 in reason) ? reason[$3] : "(no message)")}
+              /^(ok|FAIL)[[:space:]]/ {for (i=1; i<=n; i++) print $2 ": " name[i] ": " why[i]; n=0; delete reason}
+            ' "$RUNNER_TEMP/full.log"
+            echo "NOTE 'not supported on linux/amd64' skips: nettest.SupportsRawSocket probes socket(AF_INET|AF_INET6, SOCK_RAW, 0), which Linux rejects (EPROTONOSUPPORT) even for root, so upstream skips these raw-socket tests on every Linux host."
+            echo "NOTE 'no available interface' multicast skips: loopback has no MULTICAST flag on GitHub runners; enabling it makes ipv4/ipv6 TestPacketConnReadWriteMulticastUDP hang (multicast over lo is not delivered there)."
+            echo "NOTE 'avoid external network' skip: icmp TestDiag exchanges ICMP with external internet hosts and is opt-in via the test-only -diag flag (default false) upstream defines in icmp/diag_test.go."
+            echo "===== PACKAGE RESULTS ====="
+            echo "packages ok: $(count '^ok[[:space:]]' "$RUNNER_TEMP/full.log"), packages failed: $(count '^FAIL[[:space:]]' "$RUNNER_TEMP/full.log"), packages without tests: $(count '^[?][[:space:]]' "$RUNNER_TEMP/full.log")"
+            echo "TEST SUMMARY: $(count '^[[:space:]]*--- PASS' "$RUNNER_TEMP/full.log") passed (incl. subtests), $(count '^--- PASS' "$RUNNER_TEMP/full.log") top-level passed, $(count '^[[:space:]]*--- FAIL' "$RUNNER_TEMP/full.log") failed, $(count '^[[:space:]]*--- SKIP' "$RUNNER_TEMP/full.log") skipped"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: go-module-zip
+          path: build_output/v0.45.0.zip
+          if-no-files-found: error
